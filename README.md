@@ -211,7 +211,7 @@ La descompuse en `doctor_specialties (doctor_id, specialty_id)` y `doctor_branch
 
 ### 5.2 Diagrama lógico (ingeniería inversa)
 
-`diagramas/00_diagrama_logico.png`. Se obtuvo por ingeniería inversa del esquema `medicita_ips` ya creado (después de ejecutar `01_ddl.sql`): muestra cada tabla con sus columnas, tipos, claves (PK, FK, UQ), columnas generadas, índices y relaciones.
+`diagramas/00_diagrama_logico.png`. Se obtuvo por ingeniería inversa del esquema `medicita_ips` ya creado (después de ejecutar `01_ddl.sql`; en el examen se regeneró con las 5 tablas del programa de crónicos, ver la sección 11): muestra cada tabla con sus columnas, tipos, claves (PK, FK, UQ), columnas generadas, índices y relaciones.
 
 ![Diagrama lógico](diagramas/00_diagrama_logico.png)
 
@@ -364,3 +364,132 @@ Capturas de la ejecución de los scripts, en orden, sobre MySQL 8.0.
 - **Lo que compara varias filas necesita la fase 5**, y cada objeto tiene un lugar: las funciones calculan, los procedimientos validan y escriben en transacción, los triggers garantizan reglas que nadie puede saltarse, y los eventos manejan el paso del tiempo.
 - **La historia no se recalcula.** Precio copiado en el renglón, plan y aseguradora guardados en la factura, y fin de la cita guardado en la cita. La factura de octubre debe decir lo mismo en diciembre, aunque cambien la tarifa o la EPS del paciente.
 - **El privilegio mínimo se apoya en los procedimientos.** Recepción y facturación no tienen permiso de escritura directa sobre las tablas críticas: solo pueden ejecutar procedimientos que validan antes de escribir. Así los tres incidentes de octubre (citas cruzadas, fórmula con alergia y cartera descuadrada) quedan bloqueados por el motor, no por la buena voluntad del usuario.
+
+---
+
+## 11. Programa de crónicos
+
+### 11.1 Qué problema resuelve
+
+Los pacientes con hipertensión y diabetes solo aparecían cuando se sentían mal: había hipertensos con la última presión en 150 que no volvían hacía dos meses y nadie los llamaba. Este módulo inscribe a cada paciente crónico en su programa, le fija metas, lo cita a controles periódicos, registra lo que se le mide y **avisa solo** cuando una medición se sale de la meta o cuando el paciente se atrasa en sus controles.
+
+### 11.2 Cómo ejecutarlo
+
+Después de `01` a `08`, sobre la base recién creada:
+
+```bash
+mysql -u root -p --force --default-character-set=utf8mb4 < sql/09_examen_cronicos.sql
+```
+
+El archivo tiene 5 secciones (`1. DDL`, `2. DML`, `3. DQL`, `4. DQL avanzado`, `5. DCL`). Las 28 sentencias que deben fallar van precedidas de `-- ⚠️ ESPERADO: ERROR <código>`. **Verificado** en MySQL 8.0: cada error obtenido coincide, en orden y código, con su comentario, y el script se puede ejecutar dos veces seguidas con el mismo resultado (los diagnósticos de la búsqueda activa usan `NOT EXISTS` para no duplicarse). Fecha de corte: **2026-11-30**, igual que el proyecto.
+
+Los archivos `01` a `08` no se modificaron. El único cambio sobre tablas existentes es la **búsqueda activa**: 5 diagnósticos secundarios (`I10` en las atenciones 50, 87, 74 y 101; `E11` en la 51) para Luz Marina Plata, Diego Pinzón y Gabriel Rojas.
+
+### 11.3 Las 5 tablas nuevas y cómo se relacionan
+
+| Tabla | Qué guarda | FK a tablas existentes | FK a tablas nuevas |
+|---|---|---|---|
+| `program_goals` | Meta por programa e indicador (mínimo, máximo o los dos) | — | — |
+| `program_enrollments` | Inscripción de un paciente en un programa, médico tratante, intervalo, egreso | `patient_id → patients`, `doctor_id → doctors` | — |
+| `program_controls` | Controles programados, su tipo, estado, fecha de realización y nota | `encounter_id → encounters` (control de MEDICINA hecho en una consulta) | `enrollment_id → program_enrollments` |
+| `control_measurements` | Valor de cada indicador medido en un control | — | `control_id → program_controls` |
+| `program_alerts` | Alertas `FUERA_DE_META` y `SIN_CONTROL`, y su gestión | — | `measurement_id → control_measurements` (FUERA_DE_META) o `enrollment_id → program_enrollments` (SIN_CONTROL) |
+
+Decisiones de diseño:
+
+- **No hay tabla de programas.** Son dos y fijos (RC-01): el programa es un `ENUM('HIPERTENSION', 'DIABETES')`, y su código CIE-10 se resuelve en el procedimiento y en las consultas (`HIPERTENSION → I10`, `DIABETES → E11`). El diagnóstico se lee de `encounter_diagnoses`, que ya existía.
+- **3FN · "fuera de meta" no se guarda.** Se calcula comparando la medición con `program_goals`. Si fuera una columna, cambiar una meta dejaría mediciones marcadas con un dato viejo.
+- **2FN · la unidad no se guarda en `program_goals`.** La clave natural es `(program, indicator)` y la unidad depende solo del indicador (la sistólica es mmHg en los dos programas): sería una dependencia parcial, el mismo caso que `lab_tests` en el proyecto. Las unidades están documentadas en el encabezado del `09`: sistólica y diastólica en mmHg, glucosa y LDL en mg/dL, HbA1c en %, IMC en kg/m².
+- **3FN · arco exclusivo en `program_alerts`.** Una `FUERA_DE_META` apunta a la medición, y de ahí se llega a la inscripción (medición → control → inscripción). Guardar también `enrollment_id` en ella sería una dependencia transitiva. Por eso `enrollment_id` solo se llena en las `SIN_CONTROL`, que no tienen medición. Dos `CHECK` lo garantizan.
+- **"Paciente activo".** `patients` no tiene columna de estado y `01` no se puede modificar. Se considera inactivo al paciente que tiene un egreso por `FALLECIMIENTO` en cualquier programa. Lo valida el procedimiento.
+
+![Diagrama lógico](diagramas/00_diagrama_logico.png)
+
+El diagrama lógico (`diagramas/00_diagrama_logico.png`) se regeneró por **ingeniería inversa** del esquema ya creado: ahora tiene 48 tablas, y las 5 nuevas aparecen en naranja con sus FK.
+
+### 11.4 Reglas: cuáles protege la estructura y cuáles los objetos
+
+| Regla | Mecanismo |
+|---|---|
+| RC-01 Solo HIPERTENSION y DIABETES | `ENUM` (error 1265) + validación 1 del procedimiento |
+| RC-03 Una inscripción por paciente y programa | `UNIQUE (patient_id, program)` + validación 6 del procedimiento |
+| RC-04 Intervalo de 30, 60 o 90 días | `CHECK (control_interval_days IN (30, 60, 90))` + validación 2 |
+| RC-05 EGRESADA con fecha y motivo; egreso no anterior a la inscripción | `CHECK ((status = 'EGRESADA') = (discharge_date IS NOT NULL))`, otro igual con `discharge_reason` y `CHECK (discharge_date >= enrollment_date)`. No hay `DELETE` en ningún rol |
+| RC-06 Una meta por programa e indicador, al menos un límite, máximo > mínimo | `UNIQUE (program, indicator)` + dos `CHECK` |
+| RC-07 Estados y tipos del control; fecha de realización si y solo si REALIZADO | `ENUM` + `CHECK ((status = 'REALIZADO') = (performed_at IS NOT NULL))` |
+| RC-08 Una atención para un solo control; un control por inscripción y día | `encounter_id UNIQUE` + `UNIQUE (enrollment_id, scheduled_date)`; además, solo un control de MEDICINA se enlaza con una atención (`CHECK`) |
+| RC-09 Un indicador por control; valor > 0 | `UNIQUE (control_id, indicator)` + `CHECK (measured_value > 0)` |
+| RC-12 FUERA_DE_META con medición, SIN_CONTROL sin ella; GESTIONADA con fecha | `CHECK ((alert_type = 'FUERA_DE_META') = (measurement_id IS NOT NULL))`, otro igual para `SIN_CONTROL` con `enrollment_id`, `CHECK ((status = 'GESTIONADA') = (managed_at IS NOT NULL))` |
+
+Estas reglas comparan **varias filas o varias tablas**, así que no caben en un `CHECK`:
+
+| Regla | Dónde se resolvió |
+|---|---|
+| RC-02 Paciente activo con el diagnóstico confirmado en una atención de esa fecha o anterior | `sp_inscribir_paciente_cronico` (validaciones 3 y 5) |
+| RC-04 Médico tratante activo | `sp_inscribir_paciente_cronico` (validación 4) |
+| Inscripción y primer control juntos | `sp_inscribir_paciente_cronico`: una transacción con `EXIT HANDLER` que hace `ROLLBACK` |
+| RC-09 La medición pertenece a un control REALIZADO | `trg_control_measurements_after_insert` (el `SIGNAL` en un AFTER deshace el INSERT) |
+| RC-10 Alerta inmediata por medición fuera de meta | `trg_control_measurements_after_insert` |
+| RC-11 Controles vencidos → INCUMPLIDO; SIN_CONTROL diaria sin repetir | `evt_alertar_sin_control_diario` + `fn_dias_sin_control` |
+
+**Error 1442.** El trigger se dispara en `control_measurements` y solo **escribe en `program_alerts`**. De `program_controls` y `program_goals` solo lee. Si intentara modificar `control_measurements` (por ejemplo, para marcar la medición como fuera de meta), MySQL lo rechazaría con 1442. Esa es otra razón para no guardar esa marca.
+
+### 11.5 Características de `fn_dias_sin_control`
+
+`NOT DETERMINISTIC READS SQL DATA`.
+
+- **READS SQL DATA**: lee `program_enrollments` (fecha de inscripción) y `program_controls` (último control realizado). No modifica nada, así que no es `MODIFIES SQL DATA`, y como consulta tablas no puede ser `NO SQL`.
+- **NOT DETERMINISTIC**: con los mismos parámetros puede devolver otro valor. Por ejemplo, `fn_dias_sin_control(3, '2026-11-30')` da 48 antes de que Gloria venga a su control y 0 después. Declararla `DETERMINISTIC` le permitiría al motor (y a la replicación con registro binario) reutilizar un resultado que ya no es cierto.
+
+Dentro de la función, el procedimiento y el evento se usa la fecha recibida o la fecha de corte, nunca `CURDATE()` ni `NOW()`.
+
+### 11.6 El rol `rol_enfermeria_cronicos`
+
+Usuario de prueba: `'enfermera_medicita'@'localhost'`, con el rol por defecto.
+
+| Puede | Cómo |
+|---|---|
+| Consultar las 5 tablas del programa | `SELECT` sobre cada una |
+| Programar controles | `INSERT (enrollment_id, scheduled_date, control_type, encounter_id, notes)`: el estado nace PROGRAMADO por `DEFAULT`, así que no puede crear un control ya realizado |
+| Actualizar solo estado, fecha de realización y nota de un control | `UPDATE (status, performed_at, notes)` |
+| Registrar mediciones | `INSERT (control_id, indicator, measured_value)`. El trigger crea la alerta con los permisos de su `DEFINER` |
+| Gestionar alertas | `UPDATE (status, managed_at, management_note)` sobre `program_alerts` |
+| Ver nombre de pacientes y médicos, y teléfonos de pacientes | `SELECT (id, first_name, last_name)` en `patients` y `doctors`; `SELECT` por columnas en `patient_phones` |
+| Inscribir pacientes y usar la función | `EXECUTE` de `sp_inscribir_paciente_cronico` (`SQL SECURITY DEFINER`) y de `fn_dias_sin_control` |
+
+| No puede | Error real |
+|---|---|
+| Borrar alertas (ni nada del programa) | 1142 |
+| Cambiar metas | 1142 |
+| Ver documento o correo del paciente | 1143 (permiso por columnas) |
+| Insertar inscripciones directamente | 1142 |
+| Cambiar la fecha programada de un control o el tipo de una alerta | 1143 |
+| Ver facturación u otros datos clínicos | 1142 |
+| Ejecutar otros procedimientos | 1370 |
+
+La evidencia completa (`SHOW GRANTS` y la sesión real como `enfermera_medicita`) está comentada al final del `09`, junto con el script de limpieza.
+
+### 11.7 Evidencias
+
+#### Trigger · `trg_control_measurements_after_insert`
+
+Una medición en un control PROGRAMADO falla. Cuando el control pasa a REALIZADO, la sistólica de 146 genera la alerta, y la diastólica en meta y la glucosa (sin meta en HIPERTENSION) no generan nada.
+
+![Trigger del programa de crónicos](diagramas/capturas/t_cronicos_trigger.png)
+
+#### Evento · `evt_alertar_sin_control_diario`
+
+El control vencido de Diego pasa a INCUMPLIDO y aparece una SIN_CONTROL para él. Natalia ya tenía una abierta, así que no se repite, y la segunda ejecución no cambia el número de alertas.
+
+![Evento del programa de crónicos](diagramas/capturas/e_cronicos_evento.png)
+
+#### Resultados de las consultas (ejecución real)
+
+| Consulta | Filas | Qué muestra |
+|---|---|---|
+| 1 · Llamadas de diciembre | 6 | Controles PROGRAMADO del 5 al 28 de diciembre, con teléfono principal |
+| 2 · Fuera de meta en noviembre | 17 | Incluye metas de un solo límite; la glucosa de un hipertenso (sin meta) no aparece |
+| 3 · Cumplimiento por médico | 6 | Del Dr. Castillo (0 %) a los doctores Méndez y Salazar (100 %) |
+| 4 · Faltan por inscribir | 3 | Gabriel Rojas sale dos veces (le faltan los dos programas) y Luz Marina en hipertensión |
+| 5 · Atrasados | 3 | Gloria (18 días), Natalia (8) y Diego (4, nunca ha tenido un control realizado) |
+| 6 ⭐ · Última presión | 6 | 4 fuera de meta; la de Pedro viene de un control del PROGRAMA, las demás de una CONSULTA |
